@@ -1,0 +1,30 @@
+--- attention_ascend.py.orig	2026-12-05 19:00:13.480000000 +0800
++++ attention_ascend.py.patched	2026-12-09 11:21:34.148000000 +0800
+@@ -199,7 +199,9 @@
+     with cv.scope(core_mode="cube"):
+         matrix = columns[:, None] * 128 + columns[None, :]
+         q = tle.load(query + task * 16384 + matrix, is_async=False)
++        prev_page, unused_prev_mapping = _physical_page(table, 0, PHYSICAL_PAGES)
+         for step in range(pages + 1):
++            page = prev_page
+             if step < pages:
+                 page, unused_mapping = _physical_page(table, step, PHYSICAL_PAGES)
+                 k = tle.load(key + (page.to(tl.int64) * KV_HEADS + kv_head) * 16384 + matrix, is_async=False)
+@@ -213,8 +215,7 @@
+             if step > 0:
+                 prior = step - 1
+                 slot = prior & 1
+-                page, unused_mapping = _physical_page(table, prior, PHYSICAL_PAGES)
+-                v = tle.load(value + (page.to(tl.int64) * KV_HEADS + kv_head) * 16384 + matrix, is_async=False)
++                v = tle.load(value + (prev_page.to(tl.int64) * KV_HEADS + kv_head) * 16384 + matrix, is_async=False)
+                 if slot == 0:
+                     cv.sync_block_wait("vector", "cube", 8, cv.PIPE.PIPE_MTE3, cv.PIPE.PIPE_MTE2)
+                 else:
+@@ -230,6 +231,7 @@
+                         cv.sync_block_set("cube", "vector", 9, cv.PIPE.PIPE_FIX, cv.PIPE.PIPE_MTE2)
+                     else:
+                         cv.sync_block_set("cube", "vector", 10, cv.PIPE.PIPE_FIX, cv.PIPE.PIPE_MTE2)
++            prev_page = page
+ 
+     with cv.scope(core_mode="vector"):
+         row_count: tl.constexpr = 32 if SPLIT_VECTOR_ROWS else 64

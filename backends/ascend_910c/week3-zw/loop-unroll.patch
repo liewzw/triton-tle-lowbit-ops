@@ -1,0 +1,11 @@
+--- attention_ascend.py.orig	2026-12-05 19:00:13.480000000 +0800
++++ attention_ascend.py.unroll	2026-12-09 15:21:15.220000000 +0800
+@@ -199,7 +199,7 @@
+     with cv.scope(core_mode="cube"):
+         matrix = columns[:, None] * 128 + columns[None, :]
+         q = tle.load(query + task * 16384 + matrix, is_async=False)
+-        for step in range(pages + 1):
++        for step in tl.range(pages + 1, loop_unroll_factor=2):
+             if step < pages:
+                 page, unused_mapping = _physical_page(table, step, PHYSICAL_PAGES)
+                 k = tle.load(key + (page.to(tl.int64) * KV_HEADS + kv_head) * 16384 + matrix, is_async=False)
