@@ -10,6 +10,7 @@ The same run closes the week-1 caveat that the accuracy numbers only held on
 synthetic data: the L2 here is against the same-precision, same-implementation
 PyTorch reference, with reference Q/K/V gathered back out of the cache.
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -157,6 +158,8 @@ for rows in ROWS:
             entry["pipe"] = pipes
     except Exception as exc:  # noqa: BLE001
         entry["error"] = repr(exc)[:400]
+    report["module_md5"] = hashlib.md5(open(ASCEND.__file__, "rb").read()).hexdigest()
+    report["variant"] = "base"
     report["rows"][str(rows)] = entry
     print("rows", rows, json.dumps(entry), flush=True)
     del native, kc, vc, out

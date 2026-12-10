@@ -215,3 +215,39 @@ Device Id: 0,所以不是仿真器那个 0 卡前提没满足。加 --dump=on --
 
 aiv_vec_time 在三份里是 5755.0 / 5754.95 / 5755.18,Cube 侧的改动完全没有渗到 Vector,
 作为对照是干净的。
+
+running_max 消融:第一个有效的优化,以及转化率的方向不对称
+
+running_max=True 让 _consume 省掉两次 exp_weight 和两次 [rows,128] 宽的缩放乘加,
+换成两次 tl.fma,代价是 _probability 里多一次 tl.maximum 和一次 [rows] 宽的 tl.exp2。
+卡 5 die 10 独占,base 与 runmax 交替各跑三轮:
+
+| 量 | base | runmax | 差 | base 极差 |
+| --- | --- | --- | --- | --- |
+| 端到端时延 (ms) | 27.7349 | 27.0863 | −0.6486 | 0.0418 |
+| Duration(us) | 6657.1 | 6519.1 | −138.0 | 0.4 |
+| aiv_vec_time(us) | 5755.0 | 5408.5 | −346.4 | 0.0 |
+| aic_scalar_time(us) | 5200.7 | 5249.7 | +49.0 | 19.1 |
+| aic_mte2_time(us) | 1635.4 | 1674.7 | +39.3 | 5.1 |
+| aic_fixpipe_time(us) | 2410.2 | 2444.8 | +34.6 | 17.5 |
+| aiv_scalar_time(us) | 2510.6 | 2594.7 | +84.1 | 6.9 |
+| aiv_mte2_time(us) | 1361.2 | 1415.2 | +54.0 | 10.8 |
+
+端到端降 2.34%,这是目前唯一一个真省下时间的改动。L2 从 0.000210595463 变成
+0.000211158156,只在第六位之后分叉,是重基化顺序不同带来的,两边都远低于 1%,
+所以这不是只能用来计时的变体,是可以留下的优化。
+
+比省下的时间更重要的是转化率。省活儿方向 138.0 / 346.4 = 39.8%,而加活儿方向
+那次是 79%,差了一倍。Vector 让出来的时间有一多半被别的流水填回去了,上面那六个
+涨上去的计数器就是去处。所以前面"Vector 上省下的时间按 0.8 折算端到端收益"
+这句要改成按 0.4 折算,注入法测出来的暴露比例只是上界,不能直接当收益系数。
+
+剩下的 5408.5us Vector 时间仍然是墙,这次只削掉 6%。继续拆它的消融还得做。
+
+一个教训:第一次跑 running_max 时注入完全没生效,aiv_vec_time 和 L2 都和 base
+一字不差。原因是用了 partial(npu_paged_prefill, running_max=True),而
+_launch_attention 在第 417 行显式传 running_max=running_max,调用时的关键字
+盖掉了 partial 里的,不报错也不生效。low_bit_paged_attention 本身就有
+running_max 参数,直接在调用点传才对。凡是靠 partial 注入带默认值的关键字,
+都要先确认调用链上没人显式转发同名参数。skip_full_prefix 和 probability_rows
+没有被显式转发,所以之前那两组实验是真生效的。
