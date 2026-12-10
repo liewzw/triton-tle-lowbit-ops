@@ -5,3 +5,7 @@ build/
 *.py[cod]
 *.npz
 *.safetensors
+*.orig
+*.patched
+*.unroll
+*.lock

@@ -151,3 +151,40 @@ kernel,从外面 monkeypatch 就行,见 `scalar_mask.py`。
 | `scalar_mask.py` | 实验三的运行脚本,monkeypatch 翻 `skip_full_prefix=False` |
 | `scalar-base-{10,11,12}.json` | 实验三的基线三轮,卡 5 独占 |
 | `scalar-mask-{10,11,12}.json` | 实验三三轮 |
+
+核内指令流水:这个环境里做不到
+
+本来想拿 token_prefill_mix_aic 的指令级时间线,把 Vector 那 5755us 拆成 exp 和
+P 重量化两份。结论是 msopprof 的 TimelineDetail 在 910C 上拿不到,原因在环境不在
+用法。
+
+现象是采集成功、解析失败。日志里 "Profiling running finished. All task success"
+紧跟着 "Failed to get any available dump file to parse"。DeviceProf1~10.bin 十个
+文件都落盘了,非零字节 24477 到 35605,PMU 数据是真的;BasicInfo 也完整,Duration
+5954.7us、Block Dim 256、Mix Block Dim 512。唯一缺的就是指令流水那个 dump。
+
+排掉的三条。容器建的时候就是 ASCEND_VISIBLE_DEVICES=10 配
+ASCEND_RT_VISIBLE_DEVICES=0,目标 die 在容器里本来就是 device 0,msopprof 自己也打
+Device Id: 0,所以不是仿真器那个 0 卡前提没满足。加 --dump=on --warm-up=0 没变化。
+换成只跑一次 attention、不 import torch_npu.profiler、不跑 vendor baseline 的最小
+入口,再加 --kill=on 抓完就杀,报错一字不差。
+
+根因是 libcamodel.so 没随包发。TimelineDetail 的指令流水由 CA 模型产出,CANN 9.0.0
+这个镜像里 libcamodel.so 只存在 Ascend610、dav_2002、dav_2102 三处。simulator 目录
+下 Ascend910_9391、Ascend910_9382、dav_3510 都有目录,但只带 libnpu_drv_camodel.so
+和 libruntime_camodel.so。--core-id 的 help 也写明只在仿真产品上生效,是一致的。
+
+后续如果 CANN 升级,复查一句 find /usr/local/Ascend -name libcamodel.so 就能知道
+这条路通没通,不用重跑整套。
+
+下一步:用消融代替指令流水
+
+扰动法的精度够当仪器用(独占时 Duration 极差 18us),所以不等指令流水,直接把它
+从"注入测余量"改成"消融测成本"。两个变体:一个去掉在线 Softmax 的 rescale,
+每块按独立 max 算、不做跨块校正;一个把 P 的重量化换成固定 scale,省掉逐块
+求 max 和算 scale。各跑三次取中位,Duration 掉多少就是这一段的真实成本。
+
+两个变体数值上都是错的,仅用于计时,L2 不校验。
+
+两段加起来跟 Vector 那 1548us 对不上的话,差额就是第三段,大概在 PV 的 FP16
+转换上,这个结论本身也有用。
