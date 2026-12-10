@@ -11,4 +11,5 @@ json 里带 module_md5 字段回指这三份之一。
 | `attention_ascend.carry-page.py` | 22d6083ed6fb2d757ea764db3d288e60 | 页号跨迭代带下来,省一次 _physical_page |
 | `attention_ascend.unroll2.py` | fe8f06f3803cae0e2194afbb942b773a | 页循环 tl.range(loop_unroll_factor=2) |
 
-base 与另两份的差异各自只有几行,diff 一下就能看清改动范围。
+carry-page 相对 base 改了 token_prefill 页循环里的四处(201、202、216-217、232 行附近),
+unroll2 相对 base 只改了第 202 行一行。
