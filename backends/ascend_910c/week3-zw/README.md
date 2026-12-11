@@ -326,6 +326,7 @@ aiv_scalar 涨得比 aiv_vec 还多,像是这个后端把对标量常数取 max 
 先验,猜一次错一次,只做整段删除。
 
 下一步:三段递进短路
+
 那 2875us 要拆开,按删除而不是替换来做。三个变体依次放开 _probability:只保留
 qk load 加 store;再加上 product_scale 和掩码;再加上 max、exp2、sum。相邻两个的
 Duration 差分就是中间那段的成本,每一段都是删掉而不是替换。
