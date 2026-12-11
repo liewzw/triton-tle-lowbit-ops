@@ -350,3 +350,59 @@ tl.store(output + offsets, weights.to(tl.float16)),直接存 FP16,没有重量�
 两个变体对应的模块 md5:noexp 是 74796f8ed56bd401f15b460f3c793eee,vfloor 是
 7be885287f775670b473ab2eefdc6434,base 仍是 0ba5b94841f539902b46fff579e0c884。
 每份 json 里的 module_md5 字段指向其中之一,这是这类数值上错的变体唯一的生效证明。
+
+五段递进短路:exp2 不是大头,两个归约才是
+
+把 _probability 按前缀切成四级,每级只保留前面的部分、砍掉后面整段,store 一律是
+同样大小的 [64,128] FP16,所以 mte3 不变,相邻差分就是中间那段的净成本。s1 只有
+qk load 加 store;s2 加上 _page_logits 全套,也就是 product_scale 和掩码;s3 加上
+tl.max 和 anchor;s4 加上 exp2;base 再加上 tl.sum 和真 scale。卡 5 die 10 独占,
+base 与四个变体交替各跑三轮:
+
+| 段 | 内容 | ΔDuration | Δaiv_vec | Δ端到端(ms) |
+| --- | --- | --- | --- | --- |
+| vfloor→s1 | qk load | +614.5 | +271.3 | +2.583 |
+| s1→s2 | product_scale + 掩码 | +289.2 | +620.3 | +1.172 |
+| s2→s3 | tl.max + anchor | +988.3 | +1316.3 | +3.778 |
+| s3→s4 | exp2 | +187.0 | +588.5 | +0.764 |
+| s4→base | tl.sum + 真 scale | +800.9 | +779.3 | +3.179 |
+
+五段的 ΔDuration 加起来 2879.9,跟 vfloor 到 base 的 6658.6 − 3778.7 一位不差,
+所以这条阶梯是可加的,中间没有哪一段被编译器整块重排掉。三轮之间也很稳:aiv_vec
+的中位数跟第一轮逐位相同,Duration 极差最大的一级是 s3 的 0.0776ms。
+
+exp2 只值 187us。两个 axis=1 的归约,tl.max 988 加 tl.sum 801,一共 1789us,占这
+2880 的 62%。这跟之前的猜测正好相反。回头看 noexp 为什么会测反也清楚了:被换掉的
+exp2 本来就只有 187us,是这条路径上倒数第二便宜的一段,而换上去的 tl.maximum 更贵,
+所以净涨 1050us——拿一个一百多微秒的算子当大头去替,方向一开始就错了。
+
+aiv_scalar 在这条阶梯上不单调:s2→s3 掉了 898us,s4→base 又掉 142us,可这两步都是
+在加活儿,Duration 都在涨。这是"aic_scalar 含等待"那条结论的 Vector 侧版本,
+aiv_scalar 同样混着等待时间,不能单独拿它归因,只认 Duration 和 aiv_vec。
+
+下一步:把分母搬到 Cube
+
+tl.sum 那 801us 是纯 Vector 负担,而 aic_mac_time 在六个阶段里都是 1226.3,一位没
+变过,Cube 的矩阵单元一直空着在等 Vector。分母就是 P 与全 1 向量的内积,Cube 本来
+就要做 PV,再多一次 tl.dot 或者给 V 拼一列 1 就能顺带出来。数值语义不变,L2 应该
+几乎不动,这是第一个值得做成真改动的方向。
+
+tl.max 那 988us 更大,但要改语义。int8 的 QK 乘积配上已知的 qs/ks 范围,logits 有
+静态上界,用固定 anchor 就不必逐行求最大值,也不必重基化。代价是 exp2 的动态范围
+变窄,精度得先量;当前 L2 是 0.00021,离 1% 还远,有余量。这个排在分母之后。
+
+新增文件
+
+| 文件 | 说明 |
+| --- | --- |
+| `module-snapshots/attention_ascend.s{1,2,3,4}.py` | 四级短路的模块快照 |
+| `scalar_s{1,2,3,4}.py` | 四级的运行脚本,与 base 只差 OUT、PROFILE_DIR、variant |
+| `scalar-s{1,2,3,4}-5{0,1,2}.json` | 四级各三轮 |
+| `scalar-base-5{0,1,2}.json` | 同批次的基线三轮 |
+| `stages.sh` | 交替驱动,每轮前换模块、跑完改名,结束还原 base |
+| `cmp_stages.py` | 阶梯比对,按相邻差分打印 |
+
+四级的模块 md5:s1 是 7070a85c1fb53c9c77f1c0d956d1069d,s2 是
+a0f18b447b5f2130719a4e5e7ce892aa,s3 是 058980e8671986837c8afac65ba81357,s4 是
+cf49018cbd762dab64bf6cd2fd722032。每份 json 的 module_md5 和 variant 两个字段都对
+得上,跑完 base 本体仍是 0ba5b94841f539902b46fff579e0c884。
