@@ -251,3 +251,101 @@ _launch_attention 在第 417 行显式传 running_max=running_max,调用时的�
 running_max 参数,直接在调用点传才对。凡是靠 partial 注入带默认值的关键字,
 都要先确认调用链上没人显式转发同名参数。skip_full_prefix 和 probability_rows
 没有被显式转发,所以之前那两组实验是真生效的。
+
+Vector 地板:短路 _probability 测出来的下限
+
+在 _probability 开头插一个提前 return,只保留握手和一次常数 P 的 store,Vector
+那边几乎不干活。Triton 追踪 Python,提前 return 之后下面整段不会被追踪,等于真删掉。
+卡 5 die 10 独占,base 与 vfloor 交替各跑三轮:
+
+| 量 | base | vfloor | 差 | base 极差 |
+| --- | --- | --- | --- | --- |
+| 端到端时延 (ms) | 27.7070 | 16.2569 | −11.4501 | 0.0345 |
+| Duration(us) | 6653.6 | 3778.7 | −2874.9 | 12.9 |
+| aiv_vec_time(us) | 5755.0 | 2179.3 | −3575.6 | 0.0 |
+| aiv_scalar_time(us) | 2512.1 | 1358.3 | −1153.8 | 10.3 |
+| aiv_mte2_time(us) | 1367.4 | 923.2 | −444.1 | 31.0 |
+| aiv_mte3_time(us) | 507.0 | 720.8 | +213.8 | 9.5 |
+| aic_scalar_time(us) | 5192.7 | 3725.1 | −1467.6 | 34.5 |
+| aic_mac_time(us) | 1226.3 | 1226.4 | +0.1 | 0.0 |
+| aic_fixpipe_time(us) | 2410.4 | 2639.8 | +229.4 | 27.2 |
+
+地板是 3779us,比当前的 6654 低 2875us,占 kernel 时间的 43%,端到端 27.7ms 里
+有 11.45ms。所以 Vector 不只是墙,余量还很大,running_max 只吃掉了其中 138us。
+
+口径:地板里仍含握手和那次常数宽 store(aiv_mte3 涨 214us),纯 Cube 会再低一点;
+aiv_mte2 降 444us 是因为短路后 Vector 不再读 qk,但 Cube 照样算 QK 照样存,所以
+地板包含 QK 的计算,这是对的;aic_fixpipe 涨 229.4us 是 Vector 变快后 Cube 跑得
+更密、占用率上升。vfloor 三轮 16.2569 / 16.1999 / 16.2940ms,极差 0.0941ms。
+
+转化率:0.8,前面那个 0.4 作废
+
+三次扰动放在一起:
+
+| 扰动 | aiv_vec 变化 | Duration 变化 | 转化率 |
+| --- | --- | --- | --- |
+| 强制全页掩码(加) | +1548.4 | +1224.5 | 79.1% |
+| _probability 短路(减) | −3575.6 | −2874.9 | 80.4% |
+| running_max(减) | −346.4 | −138.0 | 39.8% |
+
+两次大幅度的干净扰动,一加一减,都落在 80%。不存在加活儿和省活儿方向不对称这回事,
+折算系数用 0.8。前面那节写的"要改成按 0.4 折算"是从单个样本过拟合出来的,作废。
+
+running_max 那次只有 39.8%,是因为它不是纯减法。它同时在 _probability 里加了一次
+tl.maximum 和一次 [rows] 宽的 tl.exp2,还改了 _consume,净减 346us 是几个更大的
+增减相抵之后的残差,这些增减在依赖链上的位置不同,所以对关键路径的净影响小于对
+总忙时的净影响。结论本身不变:running_max 省 2.34% 端到端,值得留。
+
+aic_scalar_time 不是忙,是等
+
+aic_scalar_time 从 5192.7 掉到 3725.1,降了 1467.6us,可是 Cube 的指令流一个字没改,
+两个 tl.dot 照做,aic_mac_time 1226.3 在所有变体里位位相同。Cube 的活儿没变而它的
+标量时间掉了 1467.6us,只能说明这个计数器里混着 sync_block_wait 的等待时间。所以
+基线那 5192.7us 不是"Cube 标量很忙",是它在等 Vector,前面写的"占 Duration 的
+78%,它是忙的"那句是错的。
+
+连带地,unroll 那次 +928us 落在 aic_scalar 上的归因也不可靠了。展开确实加了真实的
+地址运算,Duration 涨 201.7us 是证据,但那 928us 里有多少是真工作、多少是等待的
+重新分布,现在分不出来。unroll 那条只保留"净亏 201.7us,loop_unroll_factor=2
+不能用"这个结论,928 那个数不再用于归因。
+
+这条也解释了为什么 token_prefill 里 Cube 和 Vector 是锁死的。那是一条带显式握手的
+两级流水:Cube 算 QK、存 qk_base、sync_block_set 通知 Vector;Vector 等到信号才算
+_probability,算完回信号,Cube 才能做 PV。两边谁也跑不出一个 slot,所以计数器里的
+"忙"和"等"混在一起,单看 ratio 会把等待读成忙。
+
+一个失败的探针
+
+想测 tl.exp2 的成本,把它换成 tl.maximum(logits - anchor[:, None], -30.0),结果
+反了:aiv_vec_time 涨 375.5us、aiv_scalar_time 涨 533.9us、Duration 涨 1050.1us、
+端到端慢 4.26ms。替代品比被替掉的更贵,所以这次测量对 exp2 的成本什么都没说。
+aiv_scalar 涨得比 aiv_vec 还多,像是这个后端把对标量常数取 max 降级成了先把常数
+铺满 [64,128] 再逐元素比。
+
+教训:别用"换一个更便宜的算子"去测成本。对这个后端每个算子的真实代价没有可靠
+先验,猜一次错一次,只做整段删除。
+
+下一步:三段递进短路
+那 2875us 要拆开,按删除而不是替换来做。三个变体依次放开 _probability:只保留
+qk load 加 store;再加上 product_scale 和掩码;再加上 max、exp2、sum。相邻两个的
+Duration 差分就是中间那段的成本,每一段都是删掉而不是替换。
+
+前面"下一步:用消融代替指令流水"那节的两个变体作废。其中一个要"把 P 的重量化换成
+固定 scale",但 pv_int8=False 下 _probability 走的是
+tl.store(output + offsets, weights.to(tl.float16)),直接存 FP16,没有重量化这一步,
+没有对象可换。
+
+新增文件
+
+| 文件 | 说明 |
+| --- | --- |
+| `scalar_noexp.py` | 失败探针的运行脚本,exp2 换 maximum |
+| `scalar_vfloor.py` | 地板实验的运行脚本,_probability 短路 |
+| `scalar-base-3{0,1,2}.json` | noexp 那轮的基线 |
+| `scalar-noexp-3{0,1,2}.json` | noexp 三轮 |
+| `scalar-base-4{0,1,2}.json` | vfloor 那轮的基线 |
+| `scalar-vfloor-4{0,1,2}.json` | vfloor 三轮 |
+
+两个变体对应的模块 md5:noexp 是 74796f8ed56bd401f15b460f3c793eee,vfloor 是
+7be885287f775670b473ab2eefdc6434,base 仍是 0ba5b94841f539902b46fff579e0c884。
+每份 json 里的 module_md5 字段指向其中之一,这是这类数值上错的变体唯一的生效证明。
