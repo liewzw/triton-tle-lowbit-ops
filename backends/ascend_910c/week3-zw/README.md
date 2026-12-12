@@ -503,3 +503,81 @@ loop_unroll_factor=2 那次(净亏 201.7us)是同一个毛病。
 
 要拿到这 631us 得把第 0 页从循环里剥出来,两段循环体各自无分支,代价是 vector 段
 要重排、两处 sync_block_set/wait 的配对跟着拆。这是下一步,比今天做的任何改动都重。
+
+anchor 改成运行期标量:端到端 −17.2%,比写死常数还快
+
+固定 anchor 的问题不是常数不准,是常数写死在 kernel 里,窗口只有 2.75 宽、换层出界
+还是静默的。把它改成 token_prefill 的一个 float32 入参就没这个问题:每层各自标定,
+标定本身在宿主机上只要对少量行采样。kernel 侧零控制流:
+
+    if anchor_value is None:
+        maximum = tl.max(logits, axis=1)
+    else:
+        maximum = anchor_value + tl.zeros((r.shape[0],), tl.float32)
+
+`anchor_value is None` 是追踪期的 Python 判断,所以两条路各自编一份,循环里没有分支。
+实验里 A 从环境变量 ZW_ANCHOR 读,三个 A 共用同一个模块(md5 74fcf8f4),一次编译
+扫三个值。
+
+| 变体 | 端到端(ms) | Duration | aiv_vec | L2 |
+| --- | --- | --- | --- | --- |
+| base | 27.72 | 6655.8 | 5755.0 | 2.106e-4 |
+| s6 A=17(constexpr 常数) | 23.37 | 5557.8 | 4906.7 | 2.301e-4 |
+| s9 A=17(运行期标量) | 22.95 | 5450.0 | 4720.0 | 2.301e-4 |
+
+三个 A 的 L2 和 s6 逐位相同(2.2991 / 2.3011 / 2.3142e-4),数值路径完全一致;但
+aiv_vec 比 s6 低 187us,Duration 低 108us。`anchor_value + tl.zeros(...)` 的广播比
+`tl.full(常数)` 便宜,后者大概被实打实铺成了一个 [rows] 瓦片。传参不但没有代价,
+反而更快,这条值得记住:这个后端上"编译期常数更快"的直觉不成立。
+
+剥第 0 页出循环:受阻,记三条测量两条排除
+
+s7 把 tl.max 只在第 0 页算、后续页复用,分支写在循环里,数值对(L2 2.308e-4)但
+Duration 从 6649 涨到 6848,aiv_vec 倒是降了 631us——归约省下来了,循环内的标量分支
+全吃回去还倒亏。所以把第 0 页整段剥到循环外,循环从 step=1 起,两段各自无分支。
+
+剥完之后性能确实到位了:Duration 5662.7,aiv_vec 5018.6。但 L2 = 8.73,错了。拆了
+两步定位:
+
+| 变体 | 结构 | anchor | Duration | L2 |
+| --- | --- | --- | --- | --- |
+| s7 | 页 0 在循环内 | 复用 | 6848.4 | 2.308e-4 |
+| s8 | 页 0 剥出循环 | 复用 | 5737.4 | 8.731 |
+| s8a | 页 0 剥出循环 | 每页各自算 | 6433.8 | 5.217 |
+| s8b | 同 s8,range 不带起点 | 复用 | 5662.7 | 8.731 |
+
+s8a 把 anchor 共享这个变量去掉之后 L2 还是错的,所以错在剥循环的结构,不在 anchor
+复用。s8b 和 s8 的 L2 逐位相同,所以 `range(1, pages + 2)` 这种带起点的写法没问题。
+
+排除掉的还有两条:`_page_needs_mask` 在 step 传 Python 字面量 0 时判断正确(`step * 128
++ 127 > base + q0` 恒假,页 0 本来就不需要掩码);`_probability` 的位置参数顺序逐个
+核过无误。stash 与 consume 的奇偶关系也核过:原版 step s 消费页 s−2,`(s−2) & 1 == s & 1`,
+读的正是 s−2 那轮写进的槽,消费在底部 stash 之前;剥完之后页 0 由循环外写入 max_even,
+s=2 消费它,覆盖范围仍是页 0..pages−1。事件 9/10 的配对和 pv_base 的四槽轮转都没动。
+
+剩下最可能的是 `if pages > 0:` 这个运行期分支里赋的值没有正确 join 出分支,但那只会
+丢掉页 0 一页的贡献,L2 不该到 5。也就是说还有没看见的东西。这条留着,s9 已经把同等
+量级的收益用更简单的方式拿到了,再查性价比不高。另外 s8 系列没处理 SPLIT_VECTOR_ROWS
+那条路,不能拿去跑 split 模式。
+
+还没做的:host 侧按层标定
+
+A 现在从环境变量读,只是实验接法。要上生产是把 probe_logits2.py 的逻辑挪到建图时跑
+一次:对若干行采样算出逐行最大值的上下界,A 取 [max − 15, min + 14] 的中点,作为
+npu_paged_prefill 的入参传进去。采样多少行、多久标定一次,还没量。
+
+新增文件
+
+| 文件 | 说明 |
+| --- | --- |
+| `module-snapshots/attention_ascend.s8.py` | 剥第 0 页,anchor 复用 |
+| `module-snapshots/attention_ascend.s8a.py` | 剥第 0 页,anchor 各页各算 |
+| `module-snapshots/attention_ascend.s8b.py` | 同 s8,range 不带起点 |
+| `module-snapshots/attention_ascend.s9.py` | anchor 作为运行期入参 |
+| `scalar_s8{,a,b}.py` / `scalar_s9_1{6,7,8}.py` | 对应运行脚本 |
+| `scalar-s9_17-8{0,1,2}.json` / `scalar-base-8{0,1,2}.json` | s9 与基线各三轮 |
+| `probe_anchor2.py` / `probe_anchor3.py` | anchor 候选的离线探针 |
+| `stages9.sh` | s9 的交替驱动,base 不设 ZW_ANCHOR |
+
+模块 md5:s8 是 1e509529eb08a968f8611b334a9a980e,s8a 是 ffdca85d,s8b 是 e33238db,
+s9 是 74fcf8f4f786562f28aca0d5a9971436,base 仍是 0ba5b94841f539902b46fff579e0c884。
