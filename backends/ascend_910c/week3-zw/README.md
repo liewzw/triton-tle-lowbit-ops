@@ -715,3 +715,94 @@ tl.max 路径,最坏是没有加速而不是静默算错。
 | `stages11.sh` | base / s9 / s11 三方交替 |
 
 模块 md5:s10 是 2352c8e2a582ba56409595eedb82dddb,s11 是 461238232614d9e007a7f7e9174d1c77。
+
+采样标定在任何粒度都不安全,所以 A 改成调用方必须显式提供
+
+上一节说 per-head 窗口宽四倍、采样"看着可行",那是拿全局池的偏差去比 per-head 的窗口,
+不严谨。probe_pair.py 在每对自己的 8192 行里重做了一遍,结论是否定的:
+
+| 每对采 N 行 | max 被低估 | min 被高估 | 20 次里八对全安全 |
+| --- | --- | --- | --- |
+| 64 | 8.291 | 6.173 | 0/20 |
+| 256 | 6.504 | 5.035 | 0/20 |
+| 1024 | 5.118 | 4.177 | 0/20 |
+| 2048 | 4.910 | 3.516 | 0/20 |
+| 4096 | 3.957 | 3.452 | 0/20 |
+| 8192 | 0.000 | 0.000 | 20/20 |
+
+8192 那行 20/20 是因为每对总共就 8192 行,等于没采样。真正采样的五档全是 0/20,
+等间隔跨步(每隔 256/64/16/4)也全不安全。最好的一档偏差 7.41,而最窄的一对窗口
+只有 5.83,差着一截。
+
+把两次测量并起来:
+
+| A 的粒度 | 最窄窗口 | 采样偏差最好的一档 | 够不够 |
+| --- | --- | --- | --- |
+| 全局一个 | 2.75 | 4.15(N=16384) | 不够 |
+| 每 head 对 | 5.83 | 7.41(N=4096) | 不够 |
+
+极值行太稀疏是数据本身的性质,换采样策略没用。安全的 A 只能来自全量扫一遍逐行
+最大值,而算逐行最大值就要做一遍完整 QK,正是这一节删掉的那个归约。建图时做一次、
+摊到后面所有推理上是划算的,但得有代表性的 Q/K,这一层的 dump 代表不了线上流量。
+
+所以没有按原计划把算好的常数表塞进模块,那等于把一个站不住的假设写进生产路径。
+s14 把 A 变成调用方必须显式提供的入参:
+
+    def npu_paged_prefill(..., anchor_table=None):
+        # None -> kernel 走原来的 tl.max 路径,慢但永远对
+        # 给了表 -> 走快路径,正确性由调用方的标定负责
+
+入参校验照 value_head_scales 的样子写,形状、dtype、设备、连续性都查,注释里写明
+每个值必须满足 rowmax - 15 <= A <= rowmin + 14。模块里没有常数表、没有环境变量。
+
+两条等价性断言都对上了:
+
+| 变体 | anchor_table | 端到端(ms) | Duration | aiv_vec | L2 |
+| --- | --- | --- | --- | --- | --- |
+| base | 不存在这个参数 | 27.69 | 6655.8 | 5755.0 | 0.00021059546270407736 |
+| s14 | None | 27.69 | 6655.8 | 5755.0 | 0.00021059546270407736 |
+| s11 | 写死的常数表 | 23.19 | 5530.5 | 4683.2 | 0.000248363969149068 |
+| s14t | 同一张表 | 23.79 | 5491.3 | 4683.2 | 0.000248363969149068 |
+
+不传表时 L2 和 aiv_vec 与 base 逐位相同,说明新加的追踪期分支完全没碰原路径;传表时
+与已验证过的 s11 逐位相同,说明表路径的数值等价。s14t 只是测试用的壳,多三行从
+ZW_ANCHOR_PAIRS 读表,生产那份 s14 里没有。
+
+
+Python None 不能跨进嵌套的 triton.jit 调用
+
+原本想用 anchor_value=None 当"没有 anchor"的信号,和 kernel 里 probability_words
+is not None 一个路子。编译直接失败:
+
+    AttributeError("'NoneType' object has no attribute 'type'")
+
+出错节点是 ast.With,也就是 with cv.scope(...) 那个块。错误被测试脚本的
+repr(exc)[:400] 截掉了尾巴,前 400 字全是 kernel 源码,所以一开始只看到个
+CompilationError、看不到原因;把截断改成取后 900 字才拿到这句。
+
+base 里 probability_words=None 之所以没事,是因为它只在 kernel 顶层做 is not None
+判断、从不往下传;_probability 签名里的 previous_max=None 这个默认值从来没被真正
+走到过。也就是说"把 None 传进嵌套 jit 函数"在这个文件里本来就没有先例。
+
+试过把 anchor_table 从位置参数挪到签名末尾当带默认值的关键字参数(s13),照
+probability_words 的样子写,没用,报一模一样的错——所以跟声明方式无关,就是 None
+这个值本身过不去。
+
+能用的写法是不传 None:给 _probability 加一个 USE_ANCHOR: tl.constexpr 开关,不用表
+的时候 anchor 传 0.0(Python float,有类型),开关置 False。两条路各自编一份,
+None 根本不进函数,不传表那一路编出来和 base 的 L2 逐位相同。
+
+
+新增文件
+
+| 文件 | 说明 |
+| --- | --- |
+| `probe_pair.py` | 算逐行最大值并存成 rowmax-layer2.pt,占卡约一分钟 |
+| `anal_pair.py` | 纯 CPU,读那个 pt 做每对的窗口和采样分析 |
+| `module-snapshots/attention_ascend.s14.py` | 可交付形状,anchor_table 由调用方提供 |
+| `module-snapshots/attention_ascend.s14t.py` | 仅测试用,多三行从环境变量读表 |
+| `module-snapshots/attention_ascend.s12.py` | None 当信号,编译失败,留作记录 |
+| `module-snapshots/attention_ascend.s13.py` | 同上,改成关键字默认值,仍失败 |
+| `scalar_s12.py` / `scalar_s13.py` / `scalar_s14.py` / `scalar_s14t.py` | 对应运行脚本 |
+
+模块 md5:s14 是 e912aef8,s14t 是 d4b37a86,s12 是 fae83a93,s13 是 4728df57。
