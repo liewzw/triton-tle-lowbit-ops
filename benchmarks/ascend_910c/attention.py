@@ -22,6 +22,11 @@ IMAGE_ID = "sha256:30420ed54a8846e18309d73d09fd14e7319660d12660a576689999cae0c0c
 BASELINE = "828a642e8f52487415fe196eacc39ed24cd6bb79b826332adadab46d13f27bef"
 F16 = "efb43bf981c9331a3416bc588b3d02e092245e9adf778327cb57303fa87afa51"
 
+# Only kernels with the grouped logical task mapping accept the compact grid.
+GROUPED_S8 = {
+    "dde27c5f0d5adff82ba5d1314d7e4868eca3c392b5ed0ced850953a6f8ab437d",  # KV448
+}
+
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -42,6 +47,26 @@ def replace_once(path, old, new):
     if text.count(old) != 1:
         raise ValueError(f"Unexpected template {path}: {old}")
     path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def stage_s8_grid(stage, sha, mode):
+    """Patch only the run-local SharedLink used by this exact S8 binary."""
+    if sha not in GROUPED_S8:
+        return
+    if mode not in ("candidate", "s8"):
+        raise ValueError("Unexpected S8 mode")
+    # Operator replay also loads the frozen s8 in the same process. The model
+    # uses s8 for its candidate and a separate f16 link for the 16K context.
+    entry = "        class SharedLink:\n            def __getitem__(self, grid):\n"
+    launch = "                kernel = link[grid]"
+    guard = f"""                if mode == {mode!r}:
+                    if state.binary_ids[mode] != {sha!r}:
+                        raise ValueError("Grouped S8 binary mismatch")
+                    if QUERY != 8192 or context not in (24576, 32768) or tuple(grid) != (128, 8, 1):
+                        raise ValueError("Unexpected grouped S8 launch")
+                    grid = (64, 7, 1)
+"""
+    replace_once(stage / "c8_shared_prefill.py", entry + launch, entry + guard + launch)
 
 
 def source_ids(source):
@@ -100,6 +125,7 @@ def operator(work, board, sha, vector_counters):
     launcher = stage / "run-replay.sh"
     if digest(launcher) != "529ce5887766583300835fb9cf542e2e6d2ed8207da9fa19f2cc7f49a11cab5e":
         raise ValueError("Unexpected tail replay launcher")
+    stage_s8_grid(stage, sha, "candidate")
     shutil.copyfile(Path(__file__).with_name("attention_worker.py"), stage / "attention_worker.py")
     shutil.copyfile(work / "objects/shared-s8.o", stage / "shared-s8.o")
     replace_once(launcher, "$1==1 && $2==0 && $3==2", f"$1=={board} && $2==0 && $3=={2 * board}")
@@ -175,7 +201,7 @@ def pipe8_times(summary):
 
 
 def model_run(work, board, sha, arm):
-    # Keep the frozen SwiGLU pipeline in both runs. Only the S8 object changes.
+    # Keep the same frozen SwiGLU pipeline in both runs.
     run = new_run({MODEL, SHARED, "prefill-fixpipe", "swiglu-prefill-tile32"})
     shared = run / SHARED
     shared.mkdir()
@@ -197,6 +223,8 @@ def model_run(work, board, sha, arm):
     (run / MODEL / "trajectory").symlink_to(FROZEN / MODEL / "trajectory", target_is_directory=True)
     stage = run / MODEL / "w8a8-input"
     subprocess.run([sys.executable, PIPELINE / "prepare_overlay.py", stage], check=True)
+    if arm == "candidate":
+        stage_s8_grid(stage, sha, "s8")
     launcher = stage / "run.sh"
     bench = stage / "bench_c8_vllm_32k.py"
     devices = [board * 2, board * 2 + 1]

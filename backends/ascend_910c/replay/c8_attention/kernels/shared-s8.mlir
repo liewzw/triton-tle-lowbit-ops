@@ -69,21 +69,53 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %0 = hivm.hir.get_block_idx -> i64
     %1 = arith.trunci %0 : i64 to i32
     %2 = arith.divsi %1, %arg19 : i32
+    %gw64 = arith.constant 64 : i32
+    %gh7 = arith.constant 7 : i32
+    %gw_match = arith.cmpi eq, %arg17, %gw64 : i32
+    %gh_match = arith.cmpi eq, %arg18, %gh7 : i32
+    %gxy_match = arith.andi %gw_match, %gh_match : i1
+    %gz_match = arith.cmpi eq, %arg19, %c1_i32 : i32
+    %go_match = arith.cmpi eq, %arg16, %c0_i32 : i32
+    %gxyo = arith.andi %gxy_match, %go_match : i1
+    %g_compact = arith.andi %gxyo, %gz_match : i1
+    %g_width = arith.select %g_compact, %c128_i32, %arg17 : i32
+    %kr_four = arith.constant 4 : i32
+    %kr_n = arith.constant 192 : i32
+    %kr_skip = arith.constant 576 : i32
+    %kr_end = arith.constant 448 : i32
+    %kr_grid = arith.cmpi eq, %g_width, %c128_i32 : i32
+    %kr_unit = arith.cmpi eq, %arg19, %c1_i32 : i32
+    %kr_origin = arith.cmpi eq, %arg16, %c0_i32 : i32
+    %kr_shape = arith.andi %kr_grid, %kr_unit : i1
+    %kr_enabled = arith.andi %kr_shape, %kr_origin : i1
+    %kr_in = arith.cmpi ult, %2, %kr_n : i32
+    %kr_group = arith.andi %kr_enabled, %kr_in : i1
+    %kr_out = arith.cmpi uge, %2, %kr_end : i32
+    %kr_empty = arith.andi %kr_enabled, %kr_out : i1
+    %kr_lanes = arith.select %kr_group, %kr_four, %c1_i32 : i32
+    %kr_count = arith.select %kr_empty, %c0_i32, %kr_lanes : i32
+    %kr_first = arith.muli %2, %kr_four : i32
+    %kr_tail = arith.addi %2, %kr_skip : i32
+    %kr_begin = arith.select %kr_in, %kr_first, %kr_tail : i32
+    %kr_base = arith.select %kr_enabled, %kr_begin, %2 : i32
+    scf.for %kr_lane = %c0_i32 to %kr_count step %c1_i32 : i32 {
+      %kr_id = arith.addi %kr_base, %kr_lane : i32
+      %kr_fill = arith.cmpi eq, %kr_lane, %c0_i32 : i32
     %dispatch_groups_per_kv = arith.constant 4 : i32
-    %dispatch_tasks_per_kv = arith.muli %arg17, %dispatch_groups_per_kv : i32
-    %dispatch_kv = arith.divsi %2, %dispatch_tasks_per_kv : i32
-    %dispatch_inside_kv = arith.remsi %2, %dispatch_tasks_per_kv : i32
+    %dispatch_tasks_per_kv = arith.muli %g_width, %dispatch_groups_per_kv : i32
+    %dispatch_kv = arith.divsi %kr_id, %dispatch_tasks_per_kv : i32
+    %dispatch_inside_kv = arith.remsi %kr_id, %dispatch_tasks_per_kv : i32
     %dispatch_head_first = arith.muli %dispatch_kv, %dispatch_groups_per_kv : i32
     %dispatch_head_lane = arith.remsi %dispatch_inside_kv, %dispatch_groups_per_kv : i32
     %3 = arith.addi %dispatch_head_first, %dispatch_head_lane : i32
     %dispatch_forward = arith.divsi %dispatch_inside_kv, %dispatch_groups_per_kv : i32
-    %dispatch_last = arith.subi %arg17, %c1_i32 : i32
+    %dispatch_last = arith.subi %g_width, %c1_i32 : i32
     %dispatch_reverse = arith.subi %dispatch_last, %dispatch_forward : i32
     %dispatch_second = arith.cmpi ne, %dispatch_kv, %c0_i32 : i32
     %zw_tail_len = arith.constant 96 : i32
     %zw_columns = arith.constant 6 : i32
     %zw_rows = arith.constant 16 : i32
-    %zw_full = arith.cmpi sge, %arg17, %zw_tail_len : i32
+    %zw_full = arith.cmpi sge, %g_width, %zw_tail_len : i32
     %zw_tail = arith.cmpi slt, %dispatch_reverse, %zw_tail_len : i32
     %zw_permute = arith.andi %zw_full, %zw_tail : i1
     %zw_column = arith.remui %dispatch_reverse, %zw_columns : i32
@@ -100,7 +132,7 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %12 = arith.muli %3, %c128_i32 : i32
     %13 = arith.addi %12, %7 : i32
     %14 = arith.extsi %13 : i32 to i64
-    %15 = arith.muli %3, %arg17 : i32
+    %15 = arith.muli %3, %g_width : i32
     %16 = arith.addi %15, %6 : i32
     %17 = arith.extsi %16 : i32 to i64
     %18 = arith.index_cast %8 : i32 to index
@@ -180,7 +212,9 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
       %73 = hivm.hir.pointer_cast(%c16384_i64) : memref<4x8x16x32xi8, #hivm.address_space<cbuf>>
       %cast_7 = memref.cast %reinterpret_cast_6 : memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>> to memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
       %cast_8 = memref.cast %73 : memref<4x8x16x32xi8, #hivm.address_space<cbuf>> to memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>
-      func.call @flagos_load_shared_c8_key(%cast_7, %cast_8) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+      scf.if %kr_fill {
+        func.call @flagos_load_shared_c8_key(%cast_7, %cast_8) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+      }
       hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID1>]
       %reinterpret_cast_9 = memref.reinterpret_cast %arg11 to offset: [%47], sizes: [128, 128], strides: [128, 1] : memref<?xi8, #hivm.address_space<gm>> to memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>>
       %74 = hivm.hir.pointer_cast(%c0_i64) : memref<8x8x16x16xi32, #hivm.address_space<cc>>
@@ -203,7 +237,9 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
       %80 = hivm.hir.pointer_cast(%c32768_i64) : memref<4x8x16x32xi8, #hivm.address_space<cbuf>>
       %cast_16 = memref.cast %reinterpret_cast_15 : memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>> to memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
       %cast_17 = memref.cast %80 : memref<4x8x16x32xi8, #hivm.address_space<cbuf>> to memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>
-      func.call @flagos_load_shared_c8_key(%cast_16, %cast_17) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+      scf.if %kr_fill {
+        func.call @flagos_load_shared_c8_key(%cast_16, %cast_17) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+      }
       hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
       %81 = affine.apply #map1()[%47]
       %reinterpret_cast_18 = memref.reinterpret_cast %arg11 to offset: [%81], sizes: [128, 128], strides: [128, 1] : memref<?xi8, #hivm.address_space<gm>> to memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>>
@@ -237,7 +273,9 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
         %105 = hivm.hir.pointer_cast(%c49152_i64) : memref<4x8x16x32xi8, #hivm.address_space<cbuf>>
         %cast_39 = memref.cast %reinterpret_cast_38 : memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>> to memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
         %cast_40 = memref.cast %105 : memref<4x8x16x32xi8, #hivm.address_space<cbuf>> to memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>
-        func.call @flagos_load_shared_c8_key(%cast_39, %cast_40) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+        scf.if %kr_fill {
+          func.call @flagos_load_shared_c8_key(%cast_39, %cast_40) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+        }
         hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
         %reinterpret_cast_41 = memref.reinterpret_cast %arg11 to offset: [%99], sizes: [128, 128], strides: [128, 1] : memref<?xi8, #hivm.address_space<gm>> to memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>>
         %106 = hivm.hir.pointer_cast(%c0_i64) : memref<8x8x16x16xi32, #hivm.address_space<cc>>
@@ -260,7 +298,9 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
         %112 = hivm.hir.pointer_cast(%c65536_i64) : memref<4x8x16x32xi8, #hivm.address_space<cbuf>>
         %cast_48 = memref.cast %reinterpret_cast_47 : memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>> to memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
         %cast_49 = memref.cast %112 : memref<4x8x16x32xi8, #hivm.address_space<cbuf>> to memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>
-        func.call @flagos_load_shared_c8_key(%cast_48, %cast_49) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+        scf.if %kr_fill {
+          func.call @flagos_load_shared_c8_key(%cast_48, %cast_49) : (memref<?x?xi8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xi8, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>) -> ()
+        }
         hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_MTE1>, <EVENT_ID0>]
         %113 = affine.apply #map5()[%47]
         %reinterpret_cast_50 = memref.reinterpret_cast %arg11 to offset: [%113], sizes: [128, 128], strides: [128, 1] : memref<?xi8, #hivm.address_space<gm>> to memref<128x128xi8, strided<[128, 1], offset: ?>, #hivm.address_space<gm>>
@@ -280,10 +320,14 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
       }
       hivm.hir.set_flag[<PIPE_FIX>, <PIPE_M>, <EVENT_ID0>]
       %reinterpret_cast_24 = memref.reinterpret_cast %arg5 to offset: [%c0], sizes: [256, 128], strides: [128, 1] : memref<?xbf16, #hivm.address_space<gm>> to memref<256x128xbf16, strided<[128, 1], offset: ?>, #hivm.address_space<gm>>
-      %84 = hivm.hir.pointer_cast(%c81920_i64) : memref<8x16x16x16xbf16, #hivm.address_space<cbuf>>
+      %kr_v0 = arith.constant 393216 : i64
+      %kr_va = arith.select %kr_group, %kr_v0, %c81920_i64 : i64
+      %84 = hivm.hir.pointer_cast(%kr_va) : memref<8x16x16x16xbf16, #hivm.address_space<cbuf>>
       %cast_25 = memref.cast %reinterpret_cast_24 : memref<256x128xbf16, strided<[128, 1], offset: ?>, #hivm.address_space<gm>> to memref<?x?xbf16, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
       %cast_26 = memref.cast %84 : memref<8x16x16x16xbf16, #hivm.address_space<cbuf>> to memref<?x?x?x?xbf16, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>
-      func.call @flagos_load_resident_value(%cast_25, %cast_26, %packed_first_word, %11) : (memref<?x?xbf16, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xbf16, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>, i32, i32) -> ()
+      scf.if %kr_fill {
+        func.call @flagos_load_resident_value(%cast_25, %cast_26, %packed_first_word, %11) : (memref<?x?xbf16, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?x?x?xbf16, strided<[?, ?, ?, ?], offset: ?>, #hivm.address_space<cbuf>>, i32, i32) -> ()
+      }
       hivm.hir.sync_block_wait[<CUBE>, <PIPE_MTE3>, <PIPE_MTE2>] flag = %c8_i64
       %85 = hivm.hir.pointer_cast(%c147456_i64) : memref<16x8x16x16xbf16, #hivm.address_space<cbuf>>
       %packed_prob_start = memref.reinterpret_cast %arg12 to offset: [%47], sizes: [32768], strides: [1] : memref<?xbf16, #hivm.address_space<gm>> to memref<32768xbf16, strided<[1], offset: ?>, #hivm.address_space<gm>>
@@ -496,6 +540,7 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
       hivm.hir.sync_block_set[<CUBE>, <PIPE_FIX>, <PIPE_MTE2>] flag = %prefill_pv_ready ffts_base_addr = %arg0
     }
     hivm.hir.pipe_barrier[<PIPE_ALL>]
+    }
     func.call @flagos_qk_restore_layout(%qk_layout_ctrl) : (i64) -> ()
     return
   }
@@ -578,9 +623,6 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %c65536_i64 = arith.constant 65536 : i64
     %cst_2 = arith.constant 0.000000e+00 : f32
     hivm.hir.set_ffts_base_addr %arg0
-    hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE2>, <EVENT_ID6>]
-    hivm.hir.set_mask_norm
-    hivm.hir.set_mask_norm
     %qk_page_even = arith.constant 6 : i64
     %qk_page_odd = arith.constant 7 : i64
     %packed_valid_left = arith.constant 268435456 : i32
@@ -588,21 +630,55 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %0 = hivm.hir.get_block_idx -> i64
     %1 = arith.trunci %0 : i64 to i32
     %2 = arith.divsi %1, %arg19 : i32
+    %gw64 = arith.constant 64 : i32
+    %gh7 = arith.constant 7 : i32
+    %gw_match = arith.cmpi eq, %arg17, %gw64 : i32
+    %gh_match = arith.cmpi eq, %arg18, %gh7 : i32
+    %gxy_match = arith.andi %gw_match, %gh_match : i1
+    %gz_match = arith.cmpi eq, %arg19, %c1_i32 : i32
+    %go_match = arith.cmpi eq, %arg16, %c0_i32 : i32
+    %gxyo = arith.andi %gxy_match, %go_match : i1
+    %g_compact = arith.andi %gxyo, %gz_match : i1
+    %g_width = arith.select %g_compact, %c128_i32, %arg17 : i32
+    %kr_four = arith.constant 4 : i32
+    %kr_n = arith.constant 192 : i32
+    %kr_skip = arith.constant 576 : i32
+    %kr_end = arith.constant 448 : i32
+    %kr_grid = arith.cmpi eq, %g_width, %c128_i32 : i32
+    %kr_unit = arith.cmpi eq, %arg19, %c1_i32 : i32
+    %kr_origin = arith.cmpi eq, %arg16, %c0_i32 : i32
+    %kr_shape = arith.andi %kr_grid, %kr_unit : i1
+    %kr_enabled = arith.andi %kr_shape, %kr_origin : i1
+    %kr_in = arith.cmpi ult, %2, %kr_n : i32
+    %kr_group = arith.andi %kr_enabled, %kr_in : i1
+    %kr_out = arith.cmpi uge, %2, %kr_end : i32
+    %kr_empty = arith.andi %kr_enabled, %kr_out : i1
+    %kr_lanes = arith.select %kr_group, %kr_four, %c1_i32 : i32
+    %kr_count = arith.select %kr_empty, %c0_i32, %kr_lanes : i32
+    %kr_first = arith.muli %2, %kr_four : i32
+    %kr_tail = arith.addi %2, %kr_skip : i32
+    %kr_begin = arith.select %kr_in, %kr_first, %kr_tail : i32
+    %kr_base = arith.select %kr_enabled, %kr_begin, %2 : i32
+    scf.for %kr_lane = %c0_i32 to %kr_count step %c1_i32 : i32 {
+      %kr_id = arith.addi %kr_base, %kr_lane : i32
+    hivm.hir.set_flag[<PIPE_V>, <PIPE_MTE2>, <EVENT_ID6>]
+    hivm.hir.set_mask_norm
+    hivm.hir.set_mask_norm
     %dispatch_groups_per_kv = arith.constant 4 : i32
-    %dispatch_tasks_per_kv = arith.muli %arg17, %dispatch_groups_per_kv : i32
-    %dispatch_kv = arith.divsi %2, %dispatch_tasks_per_kv : i32
-    %dispatch_inside_kv = arith.remsi %2, %dispatch_tasks_per_kv : i32
+    %dispatch_tasks_per_kv = arith.muli %g_width, %dispatch_groups_per_kv : i32
+    %dispatch_kv = arith.divsi %kr_id, %dispatch_tasks_per_kv : i32
+    %dispatch_inside_kv = arith.remsi %kr_id, %dispatch_tasks_per_kv : i32
     %dispatch_head_first = arith.muli %dispatch_kv, %dispatch_groups_per_kv : i32
     %dispatch_head_lane = arith.remsi %dispatch_inside_kv, %dispatch_groups_per_kv : i32
     %3 = arith.addi %dispatch_head_first, %dispatch_head_lane : i32
     %dispatch_forward = arith.divsi %dispatch_inside_kv, %dispatch_groups_per_kv : i32
-    %dispatch_last = arith.subi %arg17, %c1_i32 : i32
+    %dispatch_last = arith.subi %g_width, %c1_i32 : i32
     %dispatch_reverse = arith.subi %dispatch_last, %dispatch_forward : i32
     %dispatch_second = arith.cmpi ne, %dispatch_kv, %c0_i32 : i32
     %zw_tail_len = arith.constant 96 : i32
     %zw_columns = arith.constant 6 : i32
     %zw_rows = arith.constant 16 : i32
-    %zw_full = arith.cmpi sge, %arg17, %zw_tail_len : i32
+    %zw_full = arith.cmpi sge, %g_width, %zw_tail_len : i32
     %zw_tail = arith.cmpi slt, %dispatch_reverse, %zw_tail_len : i32
     %zw_permute = arith.andi %zw_full, %zw_tail : i1
     %zw_column = arith.remui %dispatch_reverse, %zw_columns : i32
@@ -613,17 +689,17 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %6 = arith.select %dispatch_second, %zw_second_tile, %dispatch_forward : i32
     %7 = hivm.hir.pointer_cast(%c0_i64) : memref<64xf32, #hivm.address_space<ub>>
     %cast = memref.cast %7 : memref<64xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
-    call @broadcast_scalar_float_to_1d(%cst_2, %cast) : (f32, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>) -> ()
+    func.call @broadcast_scalar_float_to_1d(%cst_2, %cast) : (f32, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>) -> ()
     %8 = hivm.hir.pointer_cast(%c256_i64) : memref<64x128xf32, #hivm.address_space<ub>>
     %collapse_shape = memref.collapse_shape %8 [[0, 1]] : memref<64x128xf32, #hivm.address_space<ub>> into memref<8192xf32, #hivm.address_space<ub>>
     %cast_3 = memref.cast %collapse_shape : memref<8192xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
-    call @broadcast_scalar_float_to_1d(%cst_2, %cast_3) : (f32, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>) -> ()
+    func.call @broadcast_scalar_float_to_1d(%cst_2, %cast_3) : (f32, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>) -> ()
     %9 = arith.addi %arg16, %6 : i32
     %10 = arith.divsi %3, %c8_i32 : i32
     %11 = arith.muli %3, %c128_i32 : i32
     %12 = arith.addi %11, %9 : i32
     %13 = arith.extsi %12 : i32 to i64
-    %14 = arith.muli %3, %arg17 : i32
+    %14 = arith.muli %3, %g_width : i32
     %15 = arith.addi %14, %6 : i32
     %16 = arith.extsi %15 : i32 to i64
     %17 = arith.index_cast %10 : i32 to index
@@ -678,7 +754,7 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %qscale_stage = hivm.hir.pointer_cast(%c169216_i64) : memref<512xf32, #hivm.address_space<ub>>
     %qscale_stage_dyn = memref.cast %qscale_stage : memref<512xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
     %54 = hivm.hir.pointer_cast(%c33024_i64) : memref<64xf32, #hivm.address_space<ub>>
-    call @load_gm_to_ubuf_1d_float(%qscale_source_dyn, %qscale_stage_dyn, %c0_i32, %cst_2, %c0) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<gm>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32, f32, index) -> ()
+    func.call @load_gm_to_ubuf_1d_float(%qscale_source_dyn, %qscale_stage_dyn, %c0_i32, %cst_2, %c0) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<gm>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32, f32, index) -> ()
     hivm.hir.set_flag[<PIPE_MTE2>, <PIPE_V>, <EVENT_ID0>]
     %55 = hivm.hir.pointer_cast(%c33024_i64) : memref<64xf32, #hivm.address_space<ub>>
     hivm.hir.wait_flag[<PIPE_MTE2>, <PIPE_V>, <EVENT_ID0>]
@@ -689,12 +765,12 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %cast_9 = memref.cast %54 : memref<64xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
     %cast_10 = memref.cast %55 : memref<64xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
     %cast_11 = memref.cast %56 : memref<0xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
-    call @vmuls_vs_1d_float(%cast_9, %cst_1, %cast_10, %cast_11) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, f32, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>) -> ()
+    func.call @vmuls_vs_1d_float(%cast_9, %cst_1, %cast_10, %cast_11) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, f32, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>) -> ()
     %57 = hivm.hir.pointer_cast(%c33024_i64) : memref<64xf16, #hivm.address_space<ub>>
     hivm.hir.pipe_barrier[<PIPE_V>]
     %cast_12 = memref.cast %55 : memref<64xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
     %cast_13 = memref.cast %57 : memref<64xf16, #hivm.address_space<ub>> to memref<?xf16, strided<[?], offset: ?>, #hivm.address_space<ub>>
-    call @vcast_float_to_half_1d_with_mode(%cast_12, %cast_13, %c0_i32) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, memref<?xf16, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32) -> ()
+    func.call @vcast_float_to_half_1d_with_mode(%cast_12, %cast_13, %c0_i32) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, memref<?xf16, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32) -> ()
     %shared_q_scale_buffer = hivm.hir.pointer_cast(%c49664_i64) : memref<1024xf16, #hivm.address_space<ub>>
     %shared_q_scale = memref.cast %shared_q_scale_buffer : memref<1024xf16, #hivm.address_space<ub>> to memref<?xf16, strided<[?], offset: ?>, #hivm.address_space<ub>>
     hivm.hir.pipe_barrier[<PIPE_V>]
@@ -702,7 +778,7 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     %58 = hivm.hir.pointer_cast(%c185600_i64) : memref<64xf32, #hivm.address_space<ub>>
     %cast_14 = memref.cast %7 : memref<64xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
     %cast_15 = memref.cast %58 : memref<64xf32, #hivm.address_space<ub>> to memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>
-    call @copy_ubuf_to_ubuf_1d_float(%cast_14, %cast_15, %c0_i32, %cst_2) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32, f32) -> ()
+    func.call @copy_ubuf_to_ubuf_1d_float(%cast_14, %cast_15, %c0_i32, %cst_2) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32, f32) -> ()
     hivm.hir.pipe_barrier[<PIPE_V>]
     hivm.hir.set_flag[<PIPE_MTE3>, <PIPE_V>, <EVENT_ID0>]
     hivm.hir.set_flag[<PIPE_MTE3>, <PIPE_V>, <EVENT_ID1>]
@@ -1275,6 +1351,7 @@ module attributes {dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #h
     func.call @flagos_prefill_epilogue(%ep_num_dyn, %ep_output_dyn, %ep_flags_dyn, %c185600_i64, %ep_value_scale, %ep_has_key_int, %ep_active_int) : (memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<gm>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<gm>>, memref<?xf32, strided<[?], offset: ?>, #hivm.address_space<gm>>, i64, f32, i32, i32) -> ()
     hivm.hir.wait_flag[<PIPE_V>, <PIPE_MTE2>, <EVENT_ID6>]
     hivm.hir.pipe_barrier[<PIPE_ALL>]
+    }
     return
   }
 }
