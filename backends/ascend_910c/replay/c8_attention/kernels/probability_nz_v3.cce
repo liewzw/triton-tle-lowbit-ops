@@ -78,3 +78,22 @@ void _mlir_ciface_flagos_mul_nd_qscale(
          scale->aligned + scale->offset, 64, 1, 1, 0, 8, 8, 1);
 }
 #endif
+
+#if defined(FLAGOS_CUBE)
+extern "C" [aicore] __attribute__((always_inline))
+void _mlir_ciface_zw_half_prob(DeviceView<__gm__ uint16_t *, 1> *source,
+                                DeviceView<__cbuf__ uint16_t *, 4> *target) {
+    // 8 consecutive NZ groups of 128 rows x 16 BF16 values, one page.
+    copy_gm_to_cbuf(target->aligned + target->offset, source->aligned + source->offset,
+                    0, 1, 1024, 0, 0, (pad_t)0);
+}
+extern "C" [aicore] __attribute__((always_inline))
+void _mlir_ciface_zw_half_value(DeviceView<__gm__ uint16_t *, 2> *source,
+                                 DeviceView<__cbuf__ uint16_t *, 4> *target,
+                                 uint32_t descriptor, int32_t kv_head) {
+    const int left = descriptor & ((1 << 14) - 1);
+    __gm__ uint16_t *src = source->aligned + (left * 2 + kv_head) * 16384;
+    // Contiguous groups match the 8 x 8 x 16 x 16 L1 operand.
+    copy_gm_to_cbuf(target->aligned + target->offset, src, 0, 1, 1024, 0, 0, (pad_t)0);
+}
+#endif

@@ -25,6 +25,7 @@ F16 = "efb43bf981c9331a3416bc588b3d02e092245e9adf778327cb57303fa87afa51"
 # Only kernels with the grouped logical task mapping accept the compact grid.
 GROUPED_S8 = {
     "dde27c5f0d5adff82ba5d1314d7e4868eca3c392b5ed0ced850953a6f8ab437d",  # KV448
+    "2c5c48c6ca093524c58860cb6e457648a582bce94c9038886f19ab253db081aa",  # PVRW448
 }
 
 
@@ -52,6 +53,7 @@ def replace_once(path, old, new):
 def stage_s8_grid(stage, sha, mode):
     """Patch only the run-local SharedLink used by this exact S8 binary."""
     if sha not in GROUPED_S8:
+        print("S8 replay uses the original grid for", sha, flush=True)
         return
     if mode not in ("candidate", "s8"):
         raise ValueError("Unexpected S8 mode")
@@ -67,6 +69,7 @@ def stage_s8_grid(stage, sha, mode):
                     grid = (64, 7, 1)
 """
     replace_once(stage / "c8_shared_prefill.py", entry + launch, entry + guard + launch)
+    print("S8 replay configured for 448 blocks", mode, sha, flush=True)
 
 
 def source_ids(source):

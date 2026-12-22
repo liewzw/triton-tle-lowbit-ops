@@ -2,6 +2,16 @@
 
 接手目标是 Qwen3-30B-A3B-Instruct-2507 W8A8 在 24K、32K 总 KV 上使用的 `shared-s8.o`。**第一次上机先复现 32K 尾块的 9.5 ms，再改源码。** 一个尾块有 8,192 个新 query。输入就绪和计入本块写页的历史中位数分别约 9.51 ms、9.75 ms，厂商同卡 FP16 约 12.3 ms。它们是定位入口的参考值，正式对照取当轮同卡实测。[真机验证与候选示例](../../../../docs/validation/910c-c8-attention-20261215.md)
 
+## 合并分组版时需要注意的地方
+
+本分支从 `ec7c39f` 开始，保留 INT8 QK、浮点 Softmax 和 BF16 PV。第 2 节的构建命令直接编译当前版本。要复现封存结果，请在单独的工作目录使用 `ec7c39f`。
+
+- **交错调度（Lag Weave）** 保留原启动网格，交错处理左右半页，交替使用两组 P 和 V 缓冲区。该提交可单独合入，已完成单算子和整模验证。
+- **KV448** 将 1,024 个逻辑任务分给 448 个块。前 192 个块各处理 4 个共享 K/V 的任务，其余 256 个块各处理 1 个任务。Cube 和 Vector 必须使用同一映射。
+- **PVRW448** 依赖 KV448。当尾页右半部分完全被因果掩码遮挡并且满足 `%hp_cut` 时，Vector 跳过右半页 P 写出，Cube 只读左半页 P、V 并计算对应的 PV。合并 PV 量化时，请一并核对 `shared-s8.mlir` 的 `%hp_cut`、`%hp_store` 和 `probability_nz_v3.cce` 的 `zw_half_prob`、`zw_half_value`。后两者按 BF16 布局搬运数据。
+
+两版 448 主核已完成单算子验证。合并前还需用下方入口验证整模。启动脚本只在本次回放目录中对 `GROUPED_S8` 列出的目标文件启用 `(64, 7, 1)`。其余目标文件沿用原网格。若合并后目标文件的 SHA-256 改变，先核对两侧任务映射和半页布局，再更新 [启动脚本](../../../../benchmarks/ascend_910c/attention.py) 中的列表。确认日志出现 `S8 replay configured for 448 blocks`，重新跑两份 rank 输入的 24K、32K 对照和强制回退。相对 L2 低于 1% 后，再检查整模两个 rank 的实际派发、Prefill、Decode 和整请求耗时。
+
 ## 1. 建立个人分支
 
 通过堡垒机直连已部署的 910C 宿主机，用已有的 Docker 镜像做 Git 操作。下面的例子从服务器上同步好的交接仓库克隆，先改自己的 `dev`。已有包含本手册的个人分支时直接到第 2 步。
@@ -39,7 +49,7 @@ python3 "$bench" operator --work "$work" --board "$board" --vector-counters
 python3 "$bench" e2e --work "$work" --board "$board"
 ```
 
-1. **构建**。首次使用原样源码，预期出现 `identical to frozen`，SHA-256 以 `828a642e8f52` 开头。检查 `$work/build.json`、`source/`、`build.log` 和 `objects/shared-s8.o`。改动后换一个新 `work`，从构建重跑。源码变了但目标文件完全相同，先检查改动的函数是否被调用、是否被编译器消除。
+1. **构建**。使用封存提交的原样源码时，预期出现 `identical to frozen`，SHA-256 以 `828a642e8f52` 开头。检查 `$work/build.json`、`source/`、`build.log` 和 `objects/shared-s8.o`。改动后换一个新 `work`，从构建重跑。源码变了但目标文件完全相同，先检查改动的函数是否被调用、是否被编译器消除。
 2. **单算子**。脚本将真实第 2 层 rank 0、1 的输入分别跑 32K 和 24K 对照。两种边界均做 24 轮图回放。正常输入和强制回退都对拍全量 PyTorch 同合同参考，要求输出有限、相对 L2 严格小于 1%、回退标记与封存一致。记录逐位一致性。通过后 `$work/operator.json` 指向实测报告。测试失败时，先看终端输出的 `Run directory` 下的 `c8-tail-score-replay-v1/worker.log`。
 3. **整模**。启动前校验本轮主核和单算子报告。按封存、候选顺序各启动一次 vLLM，固定输入轨迹、32,768 输入、128 输出、`arg_cache` 和 `FULL_DECODE_ONLY`。vLLM 的 Prefill 预算是 32K，Attention 内部分为四个 8K 子块。每次启动沿用封存的两轮预热和十二轮正式采样，比较两次的 `pipe8` 列。每个 rank 在 24K、32K 各需加载指定二进制并执行 48 层，每次 Decode 重放 127 次。核对实机抽样参考和 `$work/e2e.json`，分别看 Prefill、Decode、整请求。小幅差异需做反序复测。
 
